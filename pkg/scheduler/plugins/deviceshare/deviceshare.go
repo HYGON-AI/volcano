@@ -57,6 +57,12 @@ const (
 
 	HygonVHCUEnable = "deviceshare.VHCUEnable"
 
+	// ResourcePrefix is the product-family prefix for Hygon vHCU resource
+	// names and HAMi annotations. Any product family containing "cu" is
+	// accepted (hcu | *cu | dcu | acu | …, default hcu). Must match
+	// k8s-hcu-device-plugin's RESOURCE_PREFIX.
+	ResourcePrefix = "deviceshare.ResourcePrefix"
+
 	SchedulePolicyArgument = "deviceshare.SchedulePolicy"
 	ScheduleWeight         = "deviceshare.ScheduleWeight"
 
@@ -129,6 +135,15 @@ func enablePredicate(dsp *deviceSharePlugin) {
 	if (gpushare.GpuSharingEnable || gpushare.GpuNumberEnable) && vgpu.VGPUEnable {
 		klog.Fatal("gpu-share and vgpu can't be used together")
 	}
+
+	resourcePrefix := ""
+	args.GetString(&resourcePrefix, ResourcePrefix)
+	if err := config.InitResourcePrefix(resourcePrefix); err != nil {
+		klog.Fatalf("invalid %s: %v", ResourcePrefix, err)
+	}
+	vhcu.ApplyResourcePrefix(config.ResourcePrefix())
+	klog.V(3).Infof("RESOURCE_PREFIX=%s (count=%s core=%s memory=%s)",
+		config.ResourcePrefix(), config.ResourceCountName(), config.ResourceCoreName(), config.ResourceMemoryName())
 
 	knownGeometriesCMName := "volcano-vgpu-device-config"
 	args.GetString(&knownGeometriesCMName, KnownGeometriesCMName)
@@ -258,6 +273,9 @@ func (dp *deviceSharePlugin) OnSessionOpen(ssn *framework.Session) {
 			// Re-populate HCU usage from already-allocated pods so that binpack
 			// scoring can see the current utilization of each physical HCU.
 			for _, task := range nodeInfo.Tasks {
+				if task.Pod == nil {
+					continue
+				}
 				if _, ok := task.Pod.Annotations[vhcu.AssignedIDsAllocatedAnnotations]; ok {
 					hcuDevices.AddResource(task.Pod)
 				}
@@ -271,6 +289,13 @@ func (dp *deviceSharePlugin) OnSessionOpen(ssn *framework.Session) {
 		for _, val := range api.RegisteredDevices {
 			if dev, ok := node.Others[val].(api.Devices); ok {
 				if reflect.ValueOf(dev).IsNil() {
+					// A pod requesting HCU must not be bound to a node whose
+					// device info is missing, otherwise it would be bound
+					// without allocation annotations.
+					if val == vhcu.DeviceName && task.Pod != nil && vhcu.PodRequestsHCU(task.Pod) {
+						klog.V(4).Infof("pod %s/%s requests device %s but node %s has no HCU device info, rejecting", task.Pod.Namespace, task.Pod.Name, val, node.Name)
+						return api.NewFitErrWithStatus(task, node, createStatus(api.Unschedulable, "node has no HCU device information"))
+					}
 					klog.V(4).Infof("device %s is null, skipping it", val)
 					continue
 				}

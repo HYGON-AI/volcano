@@ -3,18 +3,8 @@
 
 package config
 
-const (
-	// HygonVHCUMemory extended gpu memory
-	HygonVHCUMemory = "hygon.com/hcumem"
-	// HygonVHCUCores indicates utilization percentage of VHCU
-	HygonVHCUCores = "hygon.com/hcucores"
-	// HygonVHCUNumber virtual GPU card number
-	HygonVHCUNumber = "hygon.com/hcunum"
-	// HygonVHCURegister virtual gpu information registered from device-plugin to scheduler
-	HygonVHCURegister = "hami.io/node-hcu-register"
-	// HygonVHCUHandshake for VHCU
-	HygonVHCUHandshake = "hami.io/node-handshake-hcu"
-)
+// HygonVHCURegister and HygonVHCUHandshake are declared in resource_prefix.go
+// and rebuilt by InitResourcePrefix for hcu / *cu / dcu compatibility.
 
 // HygonConfig is used for Hygon-VHCU
 type HygonConfig struct {

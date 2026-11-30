@@ -117,7 +117,18 @@ data:
         arguments:
           deviceshare.VHCUEnable: true
           deviceshare.SchedulePolicy: binpack
+          deviceshare.ResourcePrefix: hcu
 ```
+
+其中 `deviceshare.ResourcePrefix` 为资源名前缀，默认 `hcu`。校验规则与 HCU Device Plugin 一致：允许任意包含 `cu` 的产品族前缀（`hcu`、`*cu`、`dcu`、`acu`、`bcu`、`ccu` 等）；不含 `cu` 的值（如 `gpu`）为非法值，调度器启动时直接拒绝。取值须与 HCU Device Plugin 的 `RESOURCE_PREFIX` 保持一致：
+
+| `deviceshare.ResourcePrefix` | 扩展资源名 | HAMi 注解 | 节点注册注解 |
+| --- | --- | --- | --- |
+| `hcu` | `hygon.com/hcunum`、`hcucores`、`hcumem` | `hami.io/hcu-devices-to-allocate` 等 | `hami.io/node-hcu-register` |
+| `*cu` | `hygon.com/*cunum`、`*cucores`、`*cumem` | `hami.io/*cu-devices-to-allocate` 等 | `hami.io/node-*cu-register` |
+| 其他含 `cu` 前缀（如 `dcu`） | `hygon.com/dcunum`、`dcucores`、`dcumem` | `hami.io/dcu-devices-to-allocate` 等 | `hami.io/node-dcu-register` |
+
+旧版 *CU 集群升级时，将 Volcano 调度器与 Device Plugin 的前缀都设为 `*cu`，即可保持原有工作负载 YAML 中的资源名与注解不变。
 
 重启 scheduler 使配置生效：
 
@@ -141,7 +152,7 @@ allocatable:
   hygon.com/hcumem: "512"
   hygon.com/hcucores: "800"
 ```
-hygon.com/hcunum 标识可用于vHCU切分的最大数量，hygon.com/hcumem 标识可用于vHCU切分的最大显存（按照GiB单位计数），hygon.com/hcucores 标识可用于vHCU切分的最大算力（按照百分比计数）。
+hygon.com/hcunum 标识可用于vHCU切分的最大数量，hygon.com/hcumem 标识可用于vHCU切分的最大显存（按照GiB单位计数），hygon.com/hcucores 标识可用于vHCU切分的最大算力（按照百分比计数）。若 `deviceshare.ResourcePrefix` 为 `*cu`，上述资源名对应为 `hygon.com/*cunum`、`hygon.com/*cucores`、`hygon.com/*cumem`。
 ## 8. vHCU 作业示例
 
 ```yaml

@@ -69,10 +69,7 @@ func NewHCUDevices(name string, node *v1.Node) *HCUDevices {
 	if !ok {
 		return nil
 	}
-	handshake, ok := node.Annotations[deviceconfig.HygonVHCUHandshake]
-	if !ok {
-		return nil
-	}
+	handshake, handshakeOK := node.Annotations[deviceconfig.HygonVHCUHandshake]
 	nodedevices := decodeNodeDevices(name, annos)
 	if (nodedevices == nil) || len(nodedevices.Device) == 0 {
 		return nil
@@ -83,16 +80,25 @@ func NewHCUDevices(name string, node *v1.Node) *HCUDevices {
 		ResetDeviceMetrics(val.UUID, node.Name, float64(val.Memory))
 	}
 
+	// Older device plugin versions do not maintain the handshake annotation; in
+	// that case the register annotation is used directly so HCU scheduling still works.
+	if !handshakeOK {
+		klog.V(4).Infof("node %s has no HCU handshake annotation, using register annotation directly", node.Name)
+		return nodedevices
+	}
 	// We have to handshake here in order to avoid time-inconsistency between scheduler and nodes
 	if strings.Contains(handshake, "Requesting") {
-		formertime, _ := time.Parse("2006.01.02 15:04:05", strings.Split(handshake, "_")[1])
-		if time.Now().After(formertime.Add(time.Second * 60)) {
-			klog.V(3).Infof("node %v device %s leave", node.Name, handshake)
-
-			tmppat := make(map[string]string)
-			tmppat[deviceconfig.HygonVHCUHandshake] = "Deleted_" + time.Now().Format("2006.01.02 15:04:05")
-			patchNodeAnnotations(node, tmppat)
-			return nil
+		parts := strings.Split(handshake, "_")
+		if len(parts) > 1 {
+			formertime, err := time.Parse("2006.01.02 15:04:05", parts[1])
+			if err == nil && time.Now().After(formertime.Add(time.Second*60)) {
+				// The device plugin did not answer the handshake in 60s. Keep the
+				// devices and re-request instead of dropping them.
+				klog.V(3).Infof("node %v device handshake %s not answered in 60s, keeping devices and re-requesting", node.Name, handshake)
+				tmppat := make(map[string]string)
+				tmppat[deviceconfig.HygonVHCUHandshake] = "Requesting_" + time.Now().Format("2006.01.02 15:04:05")
+				patchNodeAnnotations(node, tmppat)
+			}
 		}
 	} else if strings.Contains(handshake, "Deleted") {
 		return nil
@@ -105,6 +111,9 @@ func NewHCUDevices(name string, node *v1.Node) *HCUDevices {
 }
 
 func (ds *HCUDevices) ScoreNode(pod *v1.Pod, schedulePolicy string) float64 {
+	if ds == nil {
+		return 0
+	}
 	/* TODO: we need a base score to be campatable with preemption, it means a node without evicting a task has
 	   a higher score than those needs to evict a task */
 
@@ -124,7 +133,7 @@ func (ds *HCUDevices) AddQueueResource(pod *v1.Pod) map[string]float64 {
 	res := map[string]float64{}
 	ids, ok := pod.Annotations[AssignedIDsAllocatedAnnotations]
 	if !ok {
-		klog.Errorf("pod %s has no annotation hami.io/hcu-devices-allocated", pod.Name)
+		klog.Errorf("pod %s has no annotation %s", pod.Name, AssignedIDsAllocatedAnnotations)
 		return res
 	}
 	podDev := decodePodDevices(ids)
@@ -154,7 +163,7 @@ func (ds *HCUDevices) AddResource(pod *v1.Pod) {
 func (ds *HCUDevices) addResource(annotations map[string]string, pod *v1.Pod) {
 	ids, ok := annotations[AssignedIDsAllocatedAnnotations]
 	if !ok {
-		klog.Errorf("pod %s has no annotation hami.io/hcu-devices-allocated", pod.Name)
+		klog.Errorf("pod %s has no annotation %s", pod.Name, AssignedIDsAllocatedAnnotations)
 		return
 	}
 
@@ -175,7 +184,7 @@ func (ds *HCUDevices) addResource(annotations map[string]string, pod *v1.Pod) {
 func (ds *HCUDevices) addToPodMap(annotations map[string]string, pod *v1.Pod) {
 	ids, ok := annotations[AssignedIDsAllocatedAnnotations]
 	if !ok {
-		klog.Errorf("pod %s has no annotation hami.io/hcu-devices-allocated", pod.Name)
+		klog.Errorf("pod %s has no annotation %s", pod.Name, AssignedIDsAllocatedAnnotations)
 		return
 	}
 	podDev := decodePodDevices(ids)
@@ -260,10 +269,7 @@ func (ds *HCUDevices) DeepCopy() interface{} {
 }
 
 func (ds *HCUDevices) HasDeviceRequest(pod *v1.Pod) bool {
-	if HygonVHCUEnable && checkVHCUResourcesInPod(pod) {
-		return true
-	}
-	return false
+	return PodRequestsHCU(pod)
 }
 
 func (ds *HCUDevices) Release(kubeClient kubernetes.Interface, pod *v1.Pod) error {
@@ -313,6 +319,12 @@ func (ds *HCUDevices) FilterNode(pod *v1.Pod, schedulePolicy string) (int, strin
 
 func (ds *HCUDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) error {
 	if HygonVHCUEnable {
+		if pod.Annotations != nil {
+			if _, ok := pod.Annotations[AssignedIDsAllocatedAnnotations]; ok {
+				klog.V(4).Infof("Pod %s already allocated (in-memory), skip", pod.Name)
+				return nil
+			}
+		}
 		updatedPod, err := kubeClient.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
 		if err != nil {
 			return err

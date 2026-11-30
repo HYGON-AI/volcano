@@ -54,11 +54,8 @@ const (
      commonWord: Ascend910B3
      ...
 
-   hygon:
-     resourceCountName: "hygon.com/hcunum"
-     resourceMemoryName: "hygon.com/hcumem"
-     resourceCoreName: "hygon.com/hcucores"
-     ...
+   hygon resource names are derived from deviceshare.ResourcePrefix
+   (hcu → hygon.com/hcunum, *cu → hygon.com/*cunum, dcu → hygon.com/dcunum).
 */
 
 type Config struct {
@@ -155,9 +152,9 @@ func GetDefaultDevicesConfig() *Config {
 			},
 		},
 		HygonConfig: HygonConfig{
-			ResourceCountName:   HygonVHCUNumber,
-			ResourceCoreName:    HygonVHCUCores,
-			ResourceMemoryName:  HygonVHCUMemory,
+			ResourceCountName:   ResourceCountName(),
+			ResourceCoreName:    ResourceCoreName(),
+			ResourceMemoryName:  ResourceMemoryName(),
 			DefaultMemory:       0,
 			DefaultCores:        0,
 			DefaultHCUNum:       1,
@@ -178,6 +175,7 @@ func InitDevicesConfig(cmName, cmNamespace string) {
 				"name", cmName)
 			configs = GetDefaultDevicesConfig()
 		}
+		applyResourcePrefix(configs)
 		klog.V(3).InfoS("Initializing volcano device config", "device-configs", configs)
 	})
 }

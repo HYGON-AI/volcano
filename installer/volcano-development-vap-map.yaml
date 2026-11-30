@@ -9137,6 +9137,7 @@ data:
         arguments:
           deviceshare.VHCUEnable: true
           deviceshare.SchedulePolicy: binpack
+          deviceshare.ResourcePrefix: hcu
 ---
 # Source: volcano/templates/scheduler.yaml
 kind: ClusterRole
