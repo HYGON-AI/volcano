@@ -94,13 +94,16 @@ func loadConfigFromCM(kubeClient kubernetes.Interface, cmName, cmNamespace strin
 	if !ok {
 		return nil, fmt.Errorf("%s not found", deviceConfigFileName)
 	}
-	var config Config
-	err = yaml.Unmarshal([]byte(data), &config)
+	// Start from defaults so a ConfigMap that only describes nvidia/vnpu keeps
+	// Hygon DeviceMemoryScaling and the other Hygon scalars. yaml.v2 leaves
+	// missing scalar fields at the value already stored in cfg.
+	cfg := GetDefaultDevicesConfig()
+	err = yaml.Unmarshal([]byte(data), cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	return &config, nil
+	return cfg, nil
 }
 
 func GetDefaultDevicesConfig() *Config {

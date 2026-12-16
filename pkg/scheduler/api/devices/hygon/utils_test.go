@@ -6,6 +6,8 @@ package vhcu
 import (
 	"reflect"
 	"testing"
+
+	v1 "k8s.io/api/core/v1"
 )
 
 // TestDecodeContainerDevices covers the AI-review finding: annotation
@@ -104,4 +106,37 @@ func TestDecodePodDevices(t *testing.T) {
 			t.Fatalf("decodePodDevices empty got %+v", got)
 		}
 	})
+}
+
+func TestTopologyCacheServesEveryNodeFromOneFetch(t *testing.T) {
+	calls := 0
+	oldFetch := fetchTopologyConfigMap
+	fetchTopologyConfigMap = func() (*v1.ConfigMap, error) {
+		calls++
+		return &v1.ConfigMap{Data: map[string]string{
+			"node-a": `{"DeviceCount":1}`,
+			"node-b": `{"DeviceCount":2}`,
+		}}, nil
+	}
+	t.Cleanup(func() {
+		fetchTopologyConfigMap = oldFetch
+		topologyCache = topologySnapshot{}
+	})
+	topologyCache = topologySnapshot{}
+
+	a, err := GetTopologyInfo("node-a")
+	if err != nil || a == nil || a.DeviceCount != 1 {
+		t.Fatalf("node-a topo=%+v err=%v", a, err)
+	}
+	b, err := GetTopologyInfo("node-b")
+	if err != nil || b == nil || b.DeviceCount != 2 {
+		t.Fatalf("node-b topo=%+v err=%v", b, err)
+	}
+	missing, err := GetTopologyInfo("node-c")
+	if err != nil || missing != nil {
+		t.Fatalf("node-c topo=%+v err=%v, want empty", missing, err)
+	}
+	if calls != 1 {
+		t.Fatalf("configmap fetches = %d, want 1", calls)
+	}
 }

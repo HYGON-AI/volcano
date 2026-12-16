@@ -95,7 +95,9 @@ func (ds *HCUDevices) AddPodMetrics(index int, podUID, podName string) {
 	}
 	VHCUPodMemoryAllocated.WithLabelValues(UUID, NodeName, podName).Set(float64(usage.UsedMem))
 	VHCUPodCoreAllocated.WithLabelValues(UUID, NodeName, podName).Set(float64(usage.UsedCore))
-	VHCUDevicesSharedNumber.WithLabelValues(UUID, NodeName).Inc()
+	// Set, not Inc: session rebuild commits the same pods again and must not
+	// inflate the shared-number gauge.
+	VHCUDevicesSharedNumber.WithLabelValues(UUID, NodeName).Set(float64(ds.Device[index].UsedNum))
 	VHCUDevicesAllocatedCores.WithLabelValues(UUID, NodeName).Set(float64(ds.Device[index].UsedCore))
 	VHCUDevicesAllocatedMemory.WithLabelValues(UUID, NodeName).Set(float64(ds.Device[index].UsedMem))
 }
@@ -119,7 +121,7 @@ func (ds *HCUDevices) SubPodMetrics(index int, podUID, podName string) {
 		VHCUPodMemoryAllocated.DeleteLabelValues(UUID, NodeName, podName)
 		VHCUPodCoreAllocated.DeleteLabelValues(UUID, NodeName, podName)
 	}
-	VHCUDevicesSharedNumber.WithLabelValues(UUID, NodeName).Dec()
+	VHCUDevicesSharedNumber.WithLabelValues(UUID, NodeName).Set(float64(ds.Device[index].UsedNum))
 	VHCUDevicesAllocatedCores.WithLabelValues(UUID, NodeName).Set(float64(ds.Device[index].UsedCore))
 	VHCUDevicesAllocatedMemory.WithLabelValues(UUID, NodeName).Set(float64(ds.Device[index].UsedMem))
 }

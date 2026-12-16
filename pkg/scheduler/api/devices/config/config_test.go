@@ -347,6 +347,16 @@ vnpus:
 	assert.Equal(t, int64(21527), config.VNPUs.Configs[1].MemoryAllocatable)
 }
 
+func TestUnmarshalKeepsDefaultHygonScaling(t *testing.T) {
+	cfg := GetDefaultDevicesConfig()
+	data := []byte("nvidia:\n  deviceMemoryScaling: 2\n")
+	err := yaml.Unmarshal(data, cfg)
+	assert.Nil(t, err)
+	assert.Equal(t, float64(2), cfg.NvidiaConfig.DeviceMemoryScaling)
+	assert.Equal(t, float64(1), cfg.HygonConfig.DeviceMemoryScaling)
+	assert.Equal(t, ResourceCountName(), cfg.HygonConfig.ResourceCountName)
+}
+
 func TestParseVNPUsWrapperWithEmptyConfigs(t *testing.T) {
 	yamlStr := `
 vnpus:
