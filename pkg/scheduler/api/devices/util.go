@@ -79,7 +79,11 @@ func GetClient() kubernetes.Interface {
 		kubeClient, err = NewClient()
 		if err != nil {
 			klog.ErrorS(err, "deviceshare initClient failed")
+			return nil
 		}
+	}
+	if kubeClient == nil {
+		return nil
 	}
 	return kubeClient
 }
