@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -142,7 +144,21 @@ func resourcereqs(pod *v1.Pod) []devices.ContainerDeviceRequest {
 	memoryName := getConfig().ResourceMemoryName
 	percentageName := getConfig().ResourceMemoryPercentageName
 	coreName := getConfig().ResourceCoreName
-	return devices.ExtractResourceRequest(pod, "HCU", countName, memoryName, percentageName, coreName)
+	reqs := devices.ExtractResourceRequest(pod, "HCU", countName, memoryName, percentageName, coreName)
+	return applyHCUMemoryExclusiveCores(reqs)
+}
+
+// applyHCUMemoryExclusiveCores treats a full-memory HCU request that did not
+// ask for cores as an exclusive card. An explicit cores value is left as the
+// user wrote it. The rule stays here so NVIDIA vGPU and Ascend are not forced
+// to cores=100 whenever memory percentage is 100.
+func applyHCUMemoryExclusiveCores(reqs []devices.ContainerDeviceRequest) []devices.ContainerDeviceRequest {
+	for i := range reqs {
+		if reqs[i].MemPercentagereq == 100 && reqs[i].Coresreq == 0 {
+			reqs[i].Coresreq = 100
+		}
+	}
+	return reqs
 }
 
 func checkHCUtype(annos map[string]string, cardtype string) bool {
@@ -277,10 +293,24 @@ func checkNodeHCUSharingPredicateAndScore(pod *v1.Pod, dssnap *HCUDevices, repli
 		ds = dssnap
 	}
 
-	// Select best card for exclusive request
-	topologyInfo, err := GetTopologyInfo(dssnap.Name)
-	if err != nil && topologyInfo == nil {
-		klog.V(3).Infof("No HCU topology configmap found %v", err)
+	// Topology is only used by an exclusive (full memory and full cores) request.
+	// Load it on that path so a sharing request does not GET the ConfigMap
+	// once per candidate node.
+	var (
+		topologyInfo   *Topology
+		topologyLoaded bool
+	)
+	loadTopology := func() *Topology {
+		if topologyLoaded {
+			return topologyInfo
+		}
+		topologyLoaded = true
+		info, err := GetTopologyInfo(dssnap.Name)
+		if err != nil && info == nil {
+			klog.V(3).Infof("No HCU topology configmap found %v", err)
+		}
+		topologyInfo = info
+		return topologyInfo
 	}
 
 	ctrdevs := []ContainerDevices{}
@@ -299,45 +329,55 @@ func checkNodeHCUSharingPredicateAndScore(pod *v1.Pod, dssnap *HCUDevices, repli
 		}
 
 		// Deal with exclusive request
-		if request.MemPercentagereq == 100 && request.Coresreq == 100 && topologyInfo != nil {
-			for i := len(ds.Device) - 1; i >= 0; i-- {
-				if ds.Device[i].UsedCore > 0 || ds.Device[i].UsedMem > 0 {
-					allocatedIdx = append(allocatedIdx, ds.Device[i].ID)
+		if request.MemPercentagereq == 100 && request.Coresreq == 100 {
+			if topo := loadTopology(); topo != nil {
+				for i := len(ds.Device) - 1; i >= 0; i-- {
+					dev := ds.Device[i]
+					if dev == nil {
+						continue
+					}
+					// Used cards and unhealthy cards are both unavailable to a new exclusive set.
+					if !dev.Health || dev.UsedCore > 0 || dev.UsedMem > 0 {
+						allocatedIdx = append(allocatedIdx, dev.ID)
+					}
 				}
-			}
-			filterTopologyInfo = FilterTopologyByAllocated(topologyInfo, allocatedIdx)
-			preAllocatedIdx = SelectBestDevices(filterTopologyInfo, int(request.Nums))
-			if len(preAllocatedIdx) == 0 {
-				return false, []ContainerDevices{}, 0, fmt.Errorf("no enough hcu cards on node %s for topology select", ds.Name)
-			}
-
-			for _, i := range preAllocatedIdx {
-				if i < 0 || i >= len(ds.Device) {
-					klog.Errorf("topology-selected device index %d out of range (node has %d devices)", i, len(ds.Device))
-					return false, []ContainerDevices{}, 0, fmt.Errorf("topology-selected device index %d out of range", i)
-				}
-				if !checkType(pod.Annotations, *ds.Device[i], request) {
-					klog.Errorln("failed checktype", ds.Device[i].Type, request.Type)
-					return false, []ContainerDevices{}, 0, fmt.Errorf("failed checktype %s vs %s", ds.Device[i].Type, request.Type)
+				filterTopologyInfo = FilterTopologyByAllocated(topo, allocatedIdx)
+				preAllocatedIdx = SelectBestDevices(filterTopologyInfo, int(request.Nums))
+				if len(preAllocatedIdx) == 0 {
+					return false, []ContainerDevices{}, 0, fmt.Errorf("no enough hcu cards on node %s for topology select", ds.Name)
 				}
 
-				memreqForCard := uint(float64(ds.Device[i].Memory) * float64(request.MemPercentagereq) / 100.0)
-				fit, uuid := ds.TryAddPod(ds.Device[i], memreqForCard, uint(request.Coresreq))
-				if !fit {
-					klog.Errorln("topology-selected device does not fit", ds.Device[i].ID, uuid)
-					return false, []ContainerDevices{}, 0, fmt.Errorf("topology-selected device %d (%s) does not fit", ds.Device[i].ID, uuid)
+				for _, i := range preAllocatedIdx {
+					if i < 0 || i >= len(ds.Device) {
+						klog.Errorf("topology-selected device index %d out of range (node has %d devices)", i, len(ds.Device))
+						return false, []ContainerDevices{}, 0, fmt.Errorf("topology-selected device index %d out of range", i)
+					}
+					if ds.Device[i] == nil || !ds.Device[i].Health {
+						return false, []ContainerDevices{}, 0, fmt.Errorf("topology-selected device index %d is unhealthy", i)
+					}
+					if !checkType(pod.Annotations, *ds.Device[i], request) {
+						klog.Errorln("failed checktype", ds.Device[i].Type, request.Type)
+						return false, []ContainerDevices{}, 0, fmt.Errorf("failed checktype %s vs %s", ds.Device[i].Type, request.Type)
+					}
+
+					memreqForCard := uint(float64(ds.Device[i].Memory) * float64(request.MemPercentagereq) / 100.0)
+					fit, uuid := ds.TryAddPod(ds.Device[i], memreqForCard, uint(request.Coresreq))
+					if !fit {
+						klog.Errorln("topology-selected device does not fit", ds.Device[i].ID, uuid)
+						return false, []ContainerDevices{}, 0, fmt.Errorf("topology-selected device %d (%s) does not fit", ds.Device[i].ID, uuid)
+					}
+					klog.V(3).Info("fitted uuid: ", uuid)
+					devs = append(devs, ContainerDevice{
+						UUID:      uuid,
+						Type:      request.Type,
+						Usedmem:   memreqForCard,
+						Usedcores: uint(request.Coresreq),
+					})
+					score += HCUScore(schedulePolicy, ds.Device[i])
 				}
-				klog.V(3).Info("fitted uuid: ", uuid)
-				devs = append(devs, ContainerDevice{
-					UUID:      uuid,
-					Type:      request.Type,
-					Usedmem:   memreqForCard,
-					Usedcores: uint(request.Coresreq),
-				})
-				score += HCUScore(schedulePolicy, ds.Device[i])
+				ctrdevs = append(ctrdevs, devs)
+				continue
 			}
-			ctrdevs = append(ctrdevs, devs)
-			continue
 		}
 
 	loop:
@@ -356,6 +396,9 @@ func checkNodeHCUSharingPredicateAndScore(pod *v1.Pod, dssnap *HCUDevices, repli
 			})
 		}
 		for _, i := range deviceIndices {
+			if ds.Device[i] == nil || !ds.Device[i].Health {
+				continue
+			}
 			klog.V(3).InfoS("Scoring pod request", "memReq", request.Memreq, "memPercentageReq", request.MemPercentagereq, "coresReq", request.Coresreq, "Nums", request.Nums, "Index", i, "ID", ds.Device[i].ID)
 			klog.V(3).InfoS("Current Device", "Index", i, "TotalMemory", ds.Device[i].Memory, "UsedMemory", ds.Device[i].UsedMem, "UsedCores", ds.Device[i].UsedCore, "replicate", replicate)
 			if ds.Device[i].Number <= uint(ds.Device[i].UsedNum) {
@@ -521,25 +564,72 @@ func ParseTopologyInfoConfigMap(cm *v1.ConfigMap) (map[string]*Topology, error) 
 	return result, nil
 }
 
-func GetTopologyInfo(nodeName string) (*Topology, error) {
+const (
+	// topologyConfigMapNamespace and topologyConfigMapName are the fixed
+	// location of the HCU link matrix. This is a different object from the
+	// deviceshare device-config ConfigMap.
+	topologyConfigMapNamespace = "kube-system"
+	topologyConfigMapName      = "hcu-topology-info"
+	// topologyCacheTTL collapses per-node GETs during one scheduling burst.
+	// The matrix changes only when the link layout changes.
+	topologyCacheTTL = 30 * time.Second
+)
+
+type topologySnapshot struct {
+	at    time.Time
+	topos map[string]*Topology
+	err   error
+}
+
+var (
+	topologyCacheMu sync.Mutex
+	topologyCache   topologySnapshot
+	// fetchTopologyConfigMap is replaced in tests.
+	fetchTopologyConfigMap = defaultFetchTopologyConfigMap
+)
+
+func defaultFetchTopologyConfigMap() (*v1.ConfigMap, error) {
 	if devices.GetClient() == nil {
 		return nil, fmt.Errorf("devices client is nil, cannot get topology configmap")
 	}
-	cm, err := devices.GetClient().CoreV1().ConfigMaps("kube-system").
-		Get(context.Background(), "hcu-topology-info", metav1.GetOptions{})
+	return devices.GetClient().CoreV1().ConfigMaps(topologyConfigMapNamespace).
+		Get(context.Background(), topologyConfigMapName, metav1.GetOptions{})
+}
+
+// GetTopologyInfo returns one node's link matrix. The ConfigMap is read at
+// most once per topologyCacheTTL and then reused for every node.
+func GetTopologyInfo(nodeName string) (*Topology, error) {
+	topos, err := cachedTopology()
 	if err != nil {
 		return nil, err
 	}
-
-	topos, err := ParseTopologyInfoConfigMap(cm)
-	if err != nil {
-		return nil, err
-	}
-
 	if topo, ok := topos[nodeName]; ok {
 		return topo, nil
 	}
 	return nil, nil
+}
+
+func cachedTopology() (map[string]*Topology, error) {
+	topologyCacheMu.Lock()
+	defer topologyCacheMu.Unlock()
+	if !topologyCache.at.IsZero() && time.Since(topologyCache.at) < topologyCacheTTL {
+		return topologyCache.topos, topologyCache.err
+	}
+
+	cm, err := fetchTopologyConfigMap()
+	if err != nil {
+		topologyCache = topologySnapshot{at: time.Now(), err: err}
+		klog.V(3).Infof("HCU topology cache refresh failed: %v", err)
+		return nil, err
+	}
+	topos, err := ParseTopologyInfoConfigMap(cm)
+	if err != nil {
+		topologyCache = topologySnapshot{at: time.Now(), err: err}
+		return nil, err
+	}
+	topologyCache = topologySnapshot{at: time.Now(), topos: topos}
+	klog.V(3).Infof("HCU topology cache refreshed: %d node(s)", len(topos))
+	return topos, nil
 }
 
 func FilterTopologyByAllocated(topo *Topology, allocatedIDs []int) *Topology {

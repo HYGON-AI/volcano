@@ -139,12 +139,11 @@ func (ds *HCUDevices) AddQueueResource(pod *v1.Pod) map[string]float64 {
 	podDev := decodePodDevices(ids)
 	for _, val := range podDev {
 		for _, deviceused := range val {
-			for _, gsdevice := range ds.Device {
-				if strings.Contains(deviceused.UUID, gsdevice.UUID) {
-					res[getConfig().ResourceMemoryName] += float64(deviceused.Usedmem * 1000)
-					res[getConfig().ResourceCoreName] += float64(deviceused.Usedcores * 1000)
-				}
+			if ds.findDeviceIndex(deviceused.UUID) < 0 {
+				continue
 			}
+			res[getConfig().ResourceMemoryName] += float64(deviceused.Usedmem * 1000)
+			res[getConfig().ResourceCoreName] += float64(deviceused.Usedcores * 1000)
 		}
 	}
 	klog.V(4).InfoS("AddQueueResource", "Name=", pod.Name, "res=", res)
@@ -161,74 +160,132 @@ func (ds *HCUDevices) AddResource(pod *v1.Pod) {
 }
 
 func (ds *HCUDevices) addResource(annotations map[string]string, pod *v1.Pod) {
+	if pod == nil || annotations == nil {
+		return
+	}
 	ids, ok := annotations[AssignedIDsAllocatedAnnotations]
 	if !ok {
 		klog.Errorf("pod %s has no annotation %s", pod.Name, AssignedIDsAllocatedAnnotations)
 		return
 	}
-
-	ds.addToPodMap(annotations, pod)
-
-	podDev := decodePodDevices(ids)
-	for _, val := range podDev {
-		for _, deviceused := range val {
-			for index, gsdevice := range ds.Device {
-				if strings.Contains(deviceused.UUID, gsdevice.UUID) {
-					ds.AddPodMetrics(index, string(pod.UID), pod.Name)
-				}
-			}
-		}
-	}
+	// Session rebuild and Allocate share this commit so UsedNum/UsedMem/UsedCore
+	// are recorded once per pod. A second call for the same pod is a no-op.
+	ds.commitPodDevices(pod, decodePodDevices(ids))
 }
 
-func (ds *HCUDevices) addToPodMap(annotations map[string]string, pod *v1.Pod) {
-	ids, ok := annotations[AssignedIDsAllocatedAnnotations]
-	if !ok {
-		klog.Errorf("pod %s has no annotation %s", pod.Name, AssignedIDsAllocatedAnnotations)
+// commitPodDevices records pod usage on each selected card exactly once.
+// Containers of the same pod that land on one card share a single UsedNum slot;
+// their memory and cores are summed. Calling it again for the same pod does not
+// add the usage a second time.
+func (ds *HCUDevices) commitPodDevices(pod *v1.Pod, podDevs []ContainerDevices) {
+	if ds == nil || pod == nil {
 		return
 	}
-	podDev := decodePodDevices(ids)
-	for _, val := range podDev {
-		for _, deviceused := range val {
-			for idx, gsdevice := range ds.Device {
-				if strings.Contains(deviceused.UUID, gsdevice.UUID) {
-					podUID := string(pod.UID)
-					_, ok := gsdevice.PodMap[podUID]
-					if !ok {
-						ds.Device[idx].PodMap[podUID] = &HCUUsage{
-							UsedMem:  0,
-							UsedCore: 0,
-						}
-					}
-					ds.Device[idx].UsedMem += deviceused.Usedmem
-					ds.Device[idx].UsedCore += deviceused.Usedcores
-					ds.Device[idx].PodMap[podUID].UsedMem += deviceused.Usedmem
-					ds.Device[idx].PodMap[podUID].UsedCore += deviceused.Usedcores
-				}
+	podUID := string(pod.UID)
+	totals := make(map[int]HCUUsage)
+	order := make([]int, 0)
+	for _, ctr := range podDevs {
+		for _, used := range ctr {
+			idx := ds.findDeviceIndex(used.UUID)
+			if idx < 0 {
+				klog.Errorf("pod %s device %s is not on node %s", pod.Name, used.UUID, ds.Name)
+				continue
 			}
+			cur, seen := totals[idx]
+			if !seen {
+				order = append(order, idx)
+			}
+			cur.UsedMem += used.Usedmem
+			cur.UsedCore += used.Usedcores
+			totals[idx] = cur
+		}
+	}
+	for _, idx := range order {
+		card := ds.Device[idx]
+		if card == nil {
+			continue
+		}
+		add := totals[idx]
+		if card.PodMap == nil {
+			card.PodMap = map[string]*HCUUsage{}
+		}
+		if existing := card.PodMap[podUID]; existing != nil {
+			klog.V(4).Infof("pod %s already committed on device %s, skip", pod.Name, card.UUID)
+			continue
+		}
+		card.PodMap[podUID] = &HCUUsage{UsedMem: add.UsedMem, UsedCore: add.UsedCore}
+		card.UsedNum++
+		card.UsedMem += add.UsedMem
+		card.UsedCore += add.UsedCore
+		ds.AddPodMetrics(idx, podUID, pod.Name)
+	}
+}
+
+// releasePodDevices drops the usage commitPodDevices recorded for this pod.
+// A pod that is not in PodMap (already released, or never committed) is skipped,
+// so RemoveTask and Release can both call it.
+func (ds *HCUDevices) releasePodDevices(pod *v1.Pod, podDevs []ContainerDevices) {
+	if ds == nil || pod == nil {
+		return
+	}
+	podUID := string(pod.UID)
+	seen := make(map[int]struct{})
+	for _, ctr := range podDevs {
+		for _, used := range ctr {
+			idx := ds.findDeviceIndex(used.UUID)
+			if idx < 0 {
+				continue
+			}
+			if _, ok := seen[idx]; ok {
+				continue
+			}
+			seen[idx] = struct{}{}
+			card := ds.Device[idx]
+			if card == nil || card.PodMap == nil {
+				continue
+			}
+			usage := card.PodMap[podUID]
+			if usage == nil {
+				continue
+			}
+			if card.UsedNum > 0 {
+				card.UsedNum--
+			}
+			card.UsedMem = subUint(card.UsedMem, usage.UsedMem)
+			card.UsedCore = subUint(card.UsedCore, usage.UsedCore)
+			delete(card.PodMap, podUID)
+			ds.SubPodMetrics(idx, podUID, pod.Name)
 		}
 	}
 }
 
-// SubResource frees the gpu hold by the pod
+func (ds *HCUDevices) findDeviceIndex(uuid string) int {
+	// Exact match. Contains would treat "HCU-1" as a hit for annotation "HCU-10".
+	for idx, card := range ds.Device {
+		if card != nil && card.UUID != "" && card.UUID == uuid {
+			return idx
+		}
+	}
+	return -1
+}
+
+func subUint(cur, delta uint) uint {
+	if cur < delta {
+		return 0
+	}
+	return cur - delta
+}
+
+// SubResource frees the HCU held by the pod.
 func (ds *HCUDevices) SubResource(pod *v1.Pod) {
-	if ds == nil {
+	if ds == nil || pod == nil || pod.Annotations == nil {
 		return
 	}
 	ids, ok := pod.Annotations[AssignedIDsAllocatedAnnotations]
 	if !ok {
 		return
 	}
-	podDev := decodePodDevices(ids)
-	for _, val := range podDev {
-		for _, deviceused := range val {
-			for index, gsdevice := range ds.Device {
-				if strings.Contains(deviceused.UUID, gsdevice.UUID) {
-					ds.SubPodMetrics(index, string(pod.UID), pod.Name)
-				}
-			}
-		}
-	}
+	ds.releasePodDevices(pod, decodePodDevices(ids))
 }
 
 // DeepCopy returns a deep copy of HCUDevices for use in dry-run simulation.
@@ -335,8 +392,10 @@ func (ds *HCUDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) err
 			return nil
 		}
 		klog.V(4).Infoln("hami-vhcu DeviceSharing:Into AllocateToPod", pod.Name)
-		fit, devices, score, err := checkNodeHCUSharingPredicateAndScore(pod, ds, false, SchedulePolicyArgument)
-		klog.V(5).Infof("schedulePolicy:%s , Allocate-ds: %+v , devices: %+v , score: %+v", SchedulePolicyArgument, ds, devices, score)
+		// Trial on a snapshot. The real ledger is updated once, below, so a
+		// successful fit is not counted twice.
+		fit, selected, score, err := checkNodeHCUSharingPredicateAndScore(pod, ds, true, SchedulePolicyArgument)
+		klog.V(5).Infof("schedulePolicy:%s , Allocate-ds: %+v , devices: %+v , score: %+v", SchedulePolicyArgument, ds, selected, score)
 		if err != nil || !fit {
 			klog.ErrorS(err, "Failed to allocate vhcu task", "pod", pod.Name)
 			return err
@@ -349,25 +408,40 @@ func (ds *HCUDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) err
 			if err != nil {
 				return errors.Errorf("node %s locked for %s hami-vhcu lockname %s", ds.Name, pod.Name, err.Error())
 			}
+			defer func() {
+				if unlockErr := nodelock.ReleaseHCUNodeLock(ds.Name, DeviceName, lockValue); unlockErr != nil {
+					klog.ErrorS(unlockErr, "Failed to release HCU node lock", "node", ds.Name, "pod", pod.Name)
+				}
+			}()
 		}
 
 		annotations := make(map[string]string)
 		annotations[AssignedNodeAnnotations] = ds.Name
 		annotations[AssignedTimeAnnotations] = strconv.FormatInt(time.Now().Unix(), 10)
-		podDevicesAnnotations := encodePodDevices(devices)
+		podDevicesAnnotations := encodePodDevices(selected)
 		annotations[AssignedIDsToAllocateAnnotations] = podDevicesAnnotations
 		annotations[AssignedIDsAllocatedAnnotations] = podDevicesAnnotations
 
 		annotations[DeviceBindPhase] = "allocating"
 		annotations[BindTimeAnnotations] = strconv.FormatInt(time.Now().Unix(), 10)
-		// To avoid that the pod allocated info updating latency, add it first
-		ds.addToPodMap(annotations, pod)
+		// UnPipeline -> Deallocate -> Release reads this same pod object.
+		// The apiserver patch alone is not visible to that rollback.
+		if pod.Annotations == nil {
+			pod.Annotations = map[string]string{}
+		}
+		for k, v := range annotations {
+			pod.Annotations[k] = v
+		}
+		ds.commitPodDevices(pod, selected)
 		err = patchPodAnnotations(kubeClient, pod, annotations)
 		if err != nil {
+			// Drop the in-memory commit and the annotations just written.
+			// Release is idempotent, so the statement rollback can still call it.
+			ds.releasePodDevices(pod, selected)
+			for k := range annotations {
+				delete(pod.Annotations, k)
+			}
 			return err
-		}
-		if NodeLockEnable {
-			nodelock.ReleaseHCUNodeLock(ds.Name, DeviceName, lockValue)
 		}
 		klog.V(3).Infoln("DeviceSharing:Allocate Success")
 	}
