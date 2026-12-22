@@ -29,6 +29,7 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -39,6 +40,16 @@ import (
 const (
 	MaxLockRetry = 5
 	NodeLockSep  = ","
+
+	// hcuNodeLockTimeout is the maximum time a HAMi-compatible node lock may
+	// stay on a node without being released by its holder.
+	hcuNodeLockTimeout = 5 * time.Minute
+
+	// bindPhaseAnnotation is the HAMi annotation that records whether the
+	// device-plugin finished allocating the pod.
+	bindPhaseAnnotation = "hami.io/bind-phase"
+	bindPhaseSuccess    = "success"
+	bindPhaseFailed     = "failed"
 )
 
 var kubeClient kubernetes.Interface
@@ -163,77 +174,181 @@ func LockNode(nodeName string, lockName string) error {
 	return fmt.Errorf("node %s has been locked within 5 minutes", nodeName)
 }
 
-func setHCUNodeLock(nodeName string, lockName string, lockValue string) error {
-	ctx := context.Background()
-	node, err := kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+// ParseNodeLock parses a HAMi-compatible node lock value in the form
+// "<RFC3339>,<namespace>,<name>". A bare RFC3339 value is accepted for
+// backward compatibility and returns an empty namespace and name.
+func ParseNodeLock(value string) (lockTime time.Time, namespace, name string, err error) {
+	parts := strings.Split(value, NodeLockSep)
+	if len(parts) == 1 {
+		lockTime, err = time.Parse(time.RFC3339Nano, value)
+		return lockTime, "", "", err
+	}
+	if len(parts) != 3 || parts[1] == "" || parts[2] == "" {
+		return time.Time{}, "", "", fmt.Errorf("invalid node lock format %q", value)
+	}
+	lockTime, err = time.Parse(time.RFC3339Nano, parts[0])
 	if err != nil {
-		return err
+		return time.Time{}, "", "", err
 	}
-	if _, ok := node.ObjectMeta.Annotations[lockName]; ok {
-		klog.V(3).Infof("node %s is locked", nodeName)
-		return fmt.Errorf("node %s is locked", nodeName)
-	}
-	updateFunc := func(annotations map[string]string) {
-		annotations[lockName] = lockValue
-	}
-	err = updateNodeAnnotations(ctx, node, updateFunc)
-	if err != nil {
-		return fmt.Errorf("setNodeLock exceeds retry count %d: %w", MaxLockRetry, err)
-	}
-	klog.InfoS("Node lock set", "node", nodeName)
-	return nil
+	return lockTime, parts[1], parts[2], nil
 }
 
-func ReleaseHCUNodeLock(nodeName string, lockName string, lockValue string) error {
+// nodeLockHolderIsStale returns true when the pod holding the lock no longer
+// needs it. The HCU/DCU device-plugin identifies the pod being allocated only
+// through this lock, so it must stay until the plugin finishes allocating the
+// holder's container.
+func nodeLockHolderIsStale(lockTime time.Time, namespace, name, nodeName string) bool {
+	if time.Since(lockTime) > hcuNodeLockTimeout {
+		return true
+	}
+	if namespace == "" || name == "" {
+		// Legacy bare-timestamp locks have no pod identity to inspect;
+		// preserve the 5-minute timeout window before reclaiming them.
+		return false
+	}
+
 	ctx := context.Background()
-	node, err := kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	pod, err := kubeClient.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return err
+		if apierrors.IsNotFound(err) {
+			return true
+		}
+		klog.ErrorS(err, "Failed to get node lock holder, keep the lock",
+			"node", nodeName, "namespace", namespace, "pod", name)
+		return false
 	}
-	if _, ok := node.ObjectMeta.Annotations[lockName]; !ok {
-		klog.V(3).InfoS("Node lock not set", "node", nodeName)
-		return nil
+
+	switch pod.Status.Phase {
+	case v1.PodRunning, v1.PodSucceeded, v1.PodFailed:
+		return true
 	}
-	updateFunc := func(annotations map[string]string) {
-		delete(annotations, lockName)
+	switch pod.Annotations[bindPhaseAnnotation] {
+	case bindPhaseSuccess, bindPhaseFailed:
+		return true
 	}
-	err = updateNodeAnnotations(ctx, node, updateFunc)
-	if err != nil {
-		return fmt.Errorf("releaseNodeLock exceeds retry count %d: %w", MaxLockRetry, err)
-	}
-	klog.InfoS("Node lock released", "node", nodeName)
-	return nil
+	return false
 }
 
-// LockHCUNode try lock device 'lockName' on node 'nodeName' with a pod-specific lock value.
+// LockHCUNode acquires a HAMi-compatible node lock with a pod-specific lock value.
+// The device-plugin reads this lock to identify the pod kubelet is allocating devices
+// for; without it the plugin falls back to scanning Pending pods and can serve one
+// pod's request to another pod.
 func LockHCUNode(nodeName string, lockName string, lockValue string) error {
+	if kubeClient == nil {
+		return fmt.Errorf("node lock client is not initialized")
+	}
+	_, namespace, name, err := ParseNodeLock(lockValue)
+	if err != nil {
+		return fmt.Errorf("invalid node lock value %q: %w", lockValue, err)
+	}
+
 	ctx := context.Background()
-	node, err := kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
-	if _, ok := node.ObjectMeta.Annotations[lockName]; !ok {
-		return setHCUNodeLock(nodeName, lockName, lockValue)
-	}
-	existing := node.ObjectMeta.Annotations[lockName]
-	lockTimeStr := existing
-	if parts := strings.SplitN(existing, NodeLockSep, 2); len(parts) > 0 {
-		lockTimeStr = parts[0]
-	}
-	lockTime, err := time.Parse(time.RFC3339, lockTimeStr)
-	if err != nil {
-		return err
-	}
-	if time.Since(lockTime) > time.Minute*5 {
-		klog.V(3).InfoS("Node lock expired", "node", nodeName, "lockTime", lockTime)
-		err = ReleaseHCUNodeLock(nodeName, lockName, lockValue)
+	for i := 0; i <= MaxLockRetry; i++ {
+		node, err := kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 		if err != nil {
-			klog.ErrorS(err, "Failed to release node lock", "node", nodeName)
 			return err
 		}
-		return setHCUNodeLock(nodeName, lockName, lockValue)
+
+		current, exists := node.Annotations[lockName]
+		if exists {
+			lockTime, curNamespace, curName, parseErr := ParseNodeLock(current)
+			if parseErr == nil && curNamespace != "" && curName != "" && curNamespace == namespace && curName == name {
+				return nil
+			}
+			if parseErr == nil && !nodeLockHolderIsStale(lockTime, curNamespace, curName, nodeName) {
+				if curNamespace == "" || curName == "" {
+					return fmt.Errorf("node %s has been locked within 5 minutes", nodeName)
+				}
+				return fmt.Errorf("node %s is locked by pod %s/%s", nodeName, curNamespace, curName)
+			}
+			if parseErr != nil {
+				klog.ErrorS(parseErr, "Invalid node lock, reclaiming", "node", nodeName, "lock", current)
+			} else {
+				klog.V(3).InfoS("Reclaiming stale node lock",
+					"node", nodeName, "namespace", curNamespace, "pod", curName)
+			}
+
+			newNode := node.DeepCopy()
+			delete(newNode.Annotations, lockName)
+			_, err = kubeClient.CoreV1().Nodes().Update(ctx, newNode, metav1.UpdateOptions{})
+			if err == nil || apierrors.IsConflict(err) {
+				continue
+			}
+			return err
+		}
+
+		newNode := node.DeepCopy()
+		if newNode.Annotations == nil {
+			newNode.Annotations = make(map[string]string)
+		}
+		newNode.Annotations[lockName] = lockValue
+		_, err = kubeClient.CoreV1().Nodes().Update(ctx, newNode, metav1.UpdateOptions{})
+		if err == nil {
+			klog.InfoS("Node lock set", "node", nodeName, "namespace", namespace, "pod", name)
+			return nil
+		}
+		if !apierrors.IsConflict(err) {
+			return err
+		}
 	}
-	return fmt.Errorf("node %s has been locked within 5 minutes", nodeName)
+	return fmt.Errorf("lock node %s exceeded retry count %d", nodeName, MaxLockRetry)
+}
+
+func releaseNodeLock(nodeName, lockName, namespace, name string) error {
+	if kubeClient == nil {
+		return fmt.Errorf("node lock client is not initialized")
+	}
+	ctx := context.Background()
+	for i := 0; i <= MaxLockRetry; i++ {
+		node, err := kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return err
+		}
+
+		current, exists := node.Annotations[lockName]
+		if !exists {
+			return nil
+		}
+		_, curNamespace, curName, err := ParseNodeLock(current)
+		if err != nil || curNamespace == "" || curName == "" || curNamespace != namespace || curName != name {
+			klog.V(4).InfoS("Node lock is not held by pod, skip release",
+				"node", nodeName, "namespace", namespace, "pod", name)
+			return nil
+		}
+
+		newNode := node.DeepCopy()
+		delete(newNode.Annotations, lockName)
+		_, err = kubeClient.CoreV1().Nodes().Update(ctx, newNode, metav1.UpdateOptions{})
+		if err == nil {
+			klog.InfoS("Node lock released", "node", nodeName, "namespace", namespace, "pod", name)
+			return nil
+		}
+		if !apierrors.IsConflict(err) {
+			return err
+		}
+	}
+	return fmt.Errorf("release node %s lock exceeded retry count %d", nodeName, MaxLockRetry)
+}
+
+// ReleaseHCUNodeLock releases the HAMi-compatible node lock only when it is
+// still held by the pod encoded in lockValue.
+func ReleaseHCUNodeLock(nodeName string, lockName string, lockValue string) error {
+	_, namespace, name, err := ParseNodeLock(lockValue)
+	if err != nil {
+		return fmt.Errorf("invalid node lock value %q: %w", lockValue, err)
+	}
+	return releaseNodeLock(nodeName, lockName, namespace, name)
+}
+
+// ReleaseNodeLockForPod releases the node lock only when it is held by pod.
+func ReleaseNodeLockForPod(nodeName, lockName string, pod *v1.Pod) error {
+	if pod == nil {
+		return nil
+	}
+	return releaseNodeLock(nodeName, lockName, pod.Namespace, pod.Name)
 }
 
 // GenerateNodeLockKeyByPod builds a lock value as RFC3339,namespace,name.

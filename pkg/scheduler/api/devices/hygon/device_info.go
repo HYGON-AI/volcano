@@ -330,32 +330,47 @@ func (ds *HCUDevices) HasDeviceRequest(pod *v1.Pod) bool {
 }
 
 func (ds *HCUDevices) Release(kubeClient kubernetes.Interface, pod *v1.Pod) error {
-	if ds == nil || pod == nil || pod.Annotations == nil {
-		return nil
-	}
-	// Release is required for rollback paths (e.g. UnPipeline) where NodeInfo
-	// does not invoke subResource for Pipelined tasks.
-	ds.SubResource(pod)
-
-	if pod.Annotations[DeviceBindPhase] == "success" {
+	if ds == nil || pod == nil {
 		return nil
 	}
 
-	keys := []string{
-		AssignedNodeAnnotations,
-		AssignedIDsToAllocateAnnotations,
-		AssignedIDsAllocatedAnnotations,
-		AssignedTimeAnnotations,
-		BindTimeAnnotations,
-		DeviceBindPhase,
+	var releaseErr error
+	if pod.Annotations != nil {
+		// Release is required for rollback paths (e.g. UnPipeline) where NodeInfo
+		// does not invoke subResource for Pipelined tasks.
+		ds.SubResource(pod)
+
+		if pod.Annotations[DeviceBindPhase] != "success" {
+			keys := []string{
+				AssignedNodeAnnotations,
+				AssignedIDsToAllocateAnnotations,
+				AssignedIDsAllocatedAnnotations,
+				AssignedTimeAnnotations,
+				BindTimeAnnotations,
+				DeviceBindPhase,
+			}
+			if err := devices.RemovePodAnnotations(kubeClient, pod, keys); err != nil {
+				releaseErr = err
+			} else {
+				for _, k := range keys {
+					delete(pod.Annotations, k)
+				}
+			}
+		}
 	}
-	if err := devices.RemovePodAnnotations(kubeClient, pod, keys); err != nil {
-		return err
+
+	if HygonVHCUEnable && NodeLockEnable && kubeClient != nil {
+		nodelock.UseClient(kubeClient)
+		if err := nodelock.ReleaseNodeLockForPod(ds.Name, DeviceName, pod); err != nil {
+			if releaseErr != nil {
+				klog.ErrorS(err, "Failed to release vhcu node lock during rollback",
+					"pod", pod.Name, "node", ds.Name)
+			} else {
+				releaseErr = err
+			}
+		}
 	}
-	for _, k := range keys {
-		delete(pod.Annotations, k)
-	}
-	return nil
+	return releaseErr
 }
 
 func (ds *HCUDevices) FilterNode(pod *v1.Pod, schedulePolicy string) (int, string, error) {
@@ -398,21 +413,24 @@ func (ds *HCUDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) err
 		klog.V(5).Infof("schedulePolicy:%s , Allocate-ds: %+v , devices: %+v , score: %+v", SchedulePolicyArgument, ds, selected, score)
 		if err != nil || !fit {
 			klog.ErrorS(err, "Failed to allocate vhcu task", "pod", pod.Name)
+			if err == nil {
+				return errors.Errorf("failed to allocate vhcu task %s on node %s", pod.Name, ds.Name)
+			}
 			return err
 		}
-		lockValue := nodelock.GenerateNodeLockKeyByPod(pod)
+		var lockValue string
 		if NodeLockEnable {
-			klog.InfoS("Node lock enabled", "node", ds.Name)
+			// The HCU/DCU device-plugin cannot see which pod kubelet is allocating for
+			// (Allocate only carries device IDs). It reads hami.io/mutex.lock to
+			// identify the pod, and without the lock it falls back to scanning Pending
+			// pods with bind-phase=allocating on the node. Hold this lock until the
+			// device-plugin finishes the allocation; otherwise two pods allocated in
+			// the same window can consume each other's requests.
 			nodelock.UseClient(kubeClient)
-			err = nodelock.LockHCUNode(ds.Name, DeviceName, lockValue)
-			if err != nil {
+			lockValue = nodelock.GenerateNodeLockKeyByPod(pod)
+			if err := nodelock.LockHCUNode(ds.Name, DeviceName, lockValue); err != nil {
 				return errors.Errorf("node %s locked for %s hami-vhcu lockname %s", ds.Name, pod.Name, err.Error())
 			}
-			defer func() {
-				if unlockErr := nodelock.ReleaseHCUNodeLock(ds.Name, DeviceName, lockValue); unlockErr != nil {
-					klog.ErrorS(unlockErr, "Failed to release HCU node lock", "node", ds.Name, "pod", pod.Name)
-				}
-			}()
 		}
 
 		annotations := make(map[string]string)
@@ -424,6 +442,16 @@ func (ds *HCUDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) err
 
 		annotations[DeviceBindPhase] = "allocating"
 		annotations[BindTimeAnnotations] = strconv.FormatInt(time.Now().Unix(), 10)
+		err = patchPodAnnotations(kubeClient, pod, annotations)
+		if err != nil {
+			if NodeLockEnable {
+				if releaseErr := nodelock.ReleaseHCUNodeLock(ds.Name, DeviceName, lockValue); releaseErr != nil {
+					klog.ErrorS(releaseErr, "Failed to release vhcu node lock after patch failure",
+						"pod", pod.Name, "node", ds.Name)
+				}
+			}
+			return err
+		}
 		// UnPipeline -> Deallocate -> Release reads this same pod object.
 		// The apiserver patch alone is not visible to that rollback.
 		if pod.Annotations == nil {
@@ -433,23 +461,12 @@ func (ds *HCUDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) err
 			pod.Annotations[k] = v
 		}
 		ds.commitPodDevices(pod, selected)
-		err = patchPodAnnotations(kubeClient, pod, annotations)
-		if err != nil {
-			// Drop the in-memory commit and the annotations just written.
-			// Release is idempotent, so the statement rollback can still call it.
-			ds.releasePodDevices(pod, selected)
-			for k := range annotations {
-				delete(pod.Annotations, k)
-			}
-			return err
-		}
 		klog.V(3).Infoln("DeviceSharing:Allocate Success")
 	}
 	return nil
 }
 
 func (ds *HCUDevices) TryAddPod(device *HCUDevice, reqmem uint, reqcores uint) (bool, string) {
-
 	if device.UsedNum+1 <= device.Number && device.UsedCore+reqcores <= device.Cores && device.UsedMem+reqmem <= device.Memory {
 		device.UsedNum++
 		device.UsedMem += reqmem
