@@ -116,5 +116,5 @@
 
 ## 5. 备注
 
-- 平台命名（HCU/DCU/AMD/XGMI）与运行时可见文案不在本开源合规清单范围，需另行执行 `audit-hygon-platform`。
+- 平台命名与运行时可见文案不在本开源合规清单范围，需另行执行 `audit-hygon-platform`。
 - 未在本文件登记的上游未改动路径，沿用上游 Volcano 原有版权与 Apache-2.0 许可。
