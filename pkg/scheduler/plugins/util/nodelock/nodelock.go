@@ -194,7 +194,7 @@ func ParseNodeLock(value string) (lockTime time.Time, namespace, name string, er
 }
 
 // nodeLockHolderIsStale returns true when the pod holding the lock no longer
-// needs it. The HCU/DCU device-plugin identifies the pod being allocated only
+// needs it. The HCU device-plugin identifies the pod being allocated only
 // through this lock, so it must stay until the plugin finishes allocating the
 // holder's container.
 func nodeLockHolderIsStale(lockTime time.Time, namespace, name, nodeName string) bool {

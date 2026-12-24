@@ -55,7 +55,7 @@ const (
      ...
 
    hygon resource names are derived from deviceshare.ResourcePrefix
-   (hcu → hygon.com/hcunum, *cu → hygon.com/*cunum, dcu → hygon.com/dcunum).
+   (hcu → hygon.com/hcunum, *cu → hygon.com/*cunum).
 */
 
 type Config struct {
