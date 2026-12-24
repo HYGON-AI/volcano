@@ -4,7 +4,7 @@
 package config
 
 // HygonVHCURegister and HygonVHCUHandshake are declared in resource_prefix.go
-// and rebuilt by InitResourcePrefix for hcu / *cu / dcu compatibility.
+// and rebuilt by InitResourcePrefix for configurable resource prefixes.
 
 // HygonConfig is used for Hygon-VHCU
 type HygonConfig struct {

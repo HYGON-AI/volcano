@@ -59,7 +59,7 @@ const (
 
 	// ResourcePrefix is the product-family prefix for Hygon vHCU resource
 	// names and HAMi annotations. Any product family containing "cu" is
-	// accepted (hcu | *cu | dcu | acu | …, default hcu). Must match
+	// accepted (hcu | *cu | acu | …, default hcu). Must match
 	// k8s-hcu-device-plugin's RESOURCE_PREFIX.
 	ResourcePrefix = "deviceshare.ResourcePrefix"
 

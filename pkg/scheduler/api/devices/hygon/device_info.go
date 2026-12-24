@@ -420,7 +420,7 @@ func (ds *HCUDevices) Allocate(kubeClient kubernetes.Interface, pod *v1.Pod) err
 		}
 		var lockValue string
 		if NodeLockEnable {
-			// The HCU/DCU device-plugin cannot see which pod kubelet is allocating for
+			// The HCU device-plugin cannot see which pod kubelet is allocating for
 			// (Allocate only carries device IDs). It reads hami.io/mutex.lock to
 			// identify the pod, and without the lock it falls back to scanning Pending
 			// pods with bind-phase=allocating on the node. Hold this lock until the
