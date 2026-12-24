@@ -18,7 +18,7 @@ const (
 	DefaultResourcePrefix = "hcu"
 )
 
-// resourcePrefix is the lowercase product-family prefix (hcu|*cu|dcu|…).
+// resourcePrefix is the lowercase product-family prefix (hcu|*cu|…).
 // Mutated only by InitResourcePrefix at scheduler startup.
 var resourcePrefix = DefaultResourcePrefix
 
@@ -34,7 +34,7 @@ var HygonVHCUHandshake = "hami.io/node-handshake-hcu"
 
 // InitResourcePrefix validates and applies deviceshare.ResourcePrefix.
 // Same rule as k8s-hcu-device-plugin: the product-family token must contain
-// "cu" (hcu, *cu, dcu, acu, bcu, ccu, …).
+// "cu" (hcu, *cu, acu, bcu, ccu, …).
 // Must be called once at startup, before InitDevicesConfig, so that the vHCU
 // resource names and HAMi annotation keys are derived from the active prefix.
 // Keep this value identical to k8s-hcu-device-plugin's RESOURCE_PREFIX.
@@ -44,7 +44,7 @@ func InitResourcePrefix(prefix string) error {
 		prefix = DefaultResourcePrefix
 	}
 	if !strings.Contains(prefix, "cu") {
-		return fmt.Errorf("invalid resource-prefix %q, want a product family containing \"cu\" (e.g. hcu, *cu, dcu)", prefix)
+		return fmt.Errorf("invalid resource-prefix %q, want a product family containing \"cu\" (e.g. hcu, *cu)", prefix)
 	}
 	resourcePrefix = prefix
 	HygonVHCURegister = fmt.Sprintf("hami.io/node-%s-register", prefix)
@@ -52,7 +52,7 @@ func InitResourcePrefix(prefix string) error {
 	return nil
 }
 
-// ResourcePrefix returns the lowercase product-family prefix (hcu|*cu|dcu|…).
+// ResourcePrefix returns the lowercase product-family prefix (hcu|*cu|…).
 func ResourcePrefix() string {
 	return resourcePrefix
 }
