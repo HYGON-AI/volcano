@@ -212,7 +212,7 @@ func checkHCUUUID(annos map[string]string, cardUUID string) bool {
 func checkType(annos map[string]string, d HCUDevice, n devices.ContainerDeviceRequest) bool {
 	//General type check, NVIDIA->NVIDIA MLU->MLU.
 	//The device type token must match the active product-family prefix
-	//(e.g. HCU-K100_AI / DCU-K100_AI / ACU-... / *CU-...), so that the
+	// (e.g. HCU-K100_AI / ACU-... / *CU-...), so that the
 	//scheduler only allocates devices registered under the configured
 	//deviceshare.ResourcePrefix.
 	if !strings.Contains(d.Type, strings.ToUpper(config.ResourcePrefix())) {
