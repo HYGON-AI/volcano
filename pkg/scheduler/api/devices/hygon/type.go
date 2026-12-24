@@ -57,7 +57,7 @@ func PodRequestsHCU(pod *v1.Pod) bool {
 }
 
 // ApplyResourcePrefix rebuilds the HAMi pod annotation keys for the active
-// product-family prefix (hcu|*cu|dcu|…), keeping them consistent with the HCU
+// product-family prefix (hcu|*cu|…), keeping them consistent with the HCU
 // device plugin. Must be called once at startup, right after config.InitResourcePrefix.
 func ApplyResourcePrefix(prefix string) {
 	AssignedIDsToAllocateAnnotations = fmt.Sprintf("hami.io/%s-devices-to-allocate", prefix)
