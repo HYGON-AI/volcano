@@ -231,7 +231,7 @@ func checkHCUUUID(annos map[string]string, cardUUID string) bool {
 
 func checkType(annos map[string]string, d HCUDevice, n devices.ContainerDeviceRequest) bool {
 	// The device type token must match the active product-family prefix
-	// (HCU-K100_AI / DCU-K100_AI / *CU-...), so the scheduler only allocates
+	// (HCU-K100_AI / *CU-...), so the scheduler only allocates
 	// devices registered under deviceshare.ResourcePrefix. The request type
 	// stays "HCU" and cannot be used for this comparison.
 	if !strings.Contains(d.Type, strings.ToUpper(config.ResourcePrefix())) {
